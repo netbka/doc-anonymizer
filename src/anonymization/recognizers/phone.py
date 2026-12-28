@@ -1,4 +1,4 @@
-"""Russian phone numbers (in addition to presidio's international recognizer)."""
+"""Russian phone numbers, and international ones written with a plus sign."""
 
 from __future__ import annotations
 
@@ -18,6 +18,11 @@ PATTERNS = [
         regex=r"(?<![\d\-])\(\d{3,5}\)\s?\d{2,3}[\s\-]?\d{2}[\s\-]?\d{2}(?![\d\-])",
         score=0.7,
     ),
+    Pattern(
+        name="international-phone",
+        regex=r"(?<![\w+])\+[1-9]\d{0,2}(?:[\s\-.]?\(?\d{1,4}\)?){2,6}(?![\d\-])",
+        score=0.8,
+    ),
 ]
 
 
@@ -31,4 +36,5 @@ class RuPhoneRecognizer(RuPatternRecognizer):
 
     def validate_result(self, pattern_text: str):  # type: ignore[override]
         digits = "".join(ch for ch in pattern_text if ch.isdigit())
-        return None if 10 <= len(digits) <= 11 else False
+        longest = 15 if pattern_text.lstrip().startswith("+") else 11
+        return None if 10 <= len(digits) <= longest else False

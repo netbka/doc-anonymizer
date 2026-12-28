@@ -29,7 +29,7 @@ _INVISIBLE = re.compile(r"[\u00ad\u200b\u200c\u200d\u2060\ufeff]")
 _SOFT_HYPHEN_BETWEEN_DIGITS = re.compile(r"(?<=\d)­(?=\d)")
 # Space variants seen in PDF text; replaced 1:1 so character offsets stay valid.
 _SPACE_VARIANTS = str.maketrans(
-    {" ": " ", " ": " ", " ": " ", " ": " ", " ": " ", " ": " "}
+    {"\u2010": "-", "\u2011": "-", " ": " ", " ": " ", " ": " ", " ": " ", " ": " ", " ": " "}
 )
 
 
@@ -70,6 +70,24 @@ class PageTextMap:
         return [w.rect for w in self.words if w.start < end and start < w.end]
 
 
+def _wraps(previous: tuple, entry: tuple, page_right: float) -> bool:
+    """Does the line of ``entry`` continue the sentence ``previous`` ends with?
+
+    MuPDF makes a block of every line once the line spacing is wide enough, so a
+    new block alone does not mean a new paragraph: a name or an address broken
+    by the line end would be read as two unrelated pieces. A continued line is
+    full width, close above and does not end like a sentence.
+    """
+    height = previous[_Y1] - previous[_Y0]
+    gap = entry[_Y0] - previous[_Y1]
+    return (
+        previous[_X1] >= 0.75 * page_right
+        and -0.5 * height <= gap <= height
+        and entry[_X0] < previous[_X0]
+        and not previous[_WORD].endswith((".", ":", ";", "!", "?"))
+    )
+
+
 def build_page_map(page) -> PageTextMap:
     """Reconstruct a page's reading-order text with per-word offsets."""
     raw = page.get_text("words") or []
@@ -82,6 +100,8 @@ def build_page_map(page) -> PageTextMap:
     words: list[WordSpan] = []
     offset = 0
     previous: tuple[int, int] | None = None
+    previous_entry: tuple | None = None
+    page_right = max((w[_X1] for w in raw), default=0.0)
 
     for entry in raw:
         word = strip_invisible(entry[_WORD])
@@ -90,7 +110,7 @@ def build_page_map(page) -> PageTextMap:
         key = (entry[_BLOCK], entry[_LINE])
         if previous is not None:
             if key[0] != previous[0]:
-                separator = "\n\n"
+                separator = "\n" if _wraps(previous_entry, entry, page_right) else "\n\n"
             elif key[1] != previous[1]:
                 separator = "\n"
             else:
@@ -113,5 +133,6 @@ def build_page_map(page) -> PageTextMap:
             )
         )
         previous = key
+        previous_entry = entry
 
     return PageTextMap(text="".join(pieces), words=words)

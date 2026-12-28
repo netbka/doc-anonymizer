@@ -34,7 +34,13 @@ from dataclasses import dataclass, field
 from src.anonymization.entity_resolver import resolve
 from src.anonymization.ner.chunking import MAX_CHARS_PER_CALL, split_into_chunks
 from src.anonymization.presidio_engine import DetectionEngine
-from src.anonymization.residual import build_residual_pattern, survives
+from src.anonymization.context import DocumentContext
+from src.anonymization.residual import (
+    build_exact_pattern,
+    build_residual_pattern,
+    survives,
+    survives_exactly,
+)
 from src.config import Settings
 from src.domain.entities import DetectedEntity
 from src.domain.errors import (
@@ -55,6 +61,7 @@ from src.pdf.text_map import PageTextMap, Rect, build_page_map, strip_invisible
 # rotation slop between get_text("words")'s tight bounding box and the
 # rendered glyph.
 _REDACT_MARGIN = (-1.5, -1.5, 1.5, 1.5)
+_GAP = 0.05
 
 # The only Info-dictionary keys that may remain (all are blanked, see below).
 _STANDARD_INFO_KEYS = frozenset(
@@ -93,6 +100,7 @@ class PdfRedactor:
         started = time.monotonic()
         placeholders = PlaceholderMap()
         document = None
+        context = None
         try:
             document = self._open(source)
 
@@ -100,9 +108,11 @@ class PdfRedactor:
             entity_types: set[str] = set()
             redactions = 0
 
+            context = self._engine.build_context(work.map.text for work in pages)
+
             # Pass 1 - detect per page (chunked), remember what to black out.
             for work in pages:
-                entities = self._detect_page(work.map.text)
+                entities = self._detect_page(work.map.text, context)
                 if not entities:
                     continue
                 for entity in entities:
@@ -129,14 +139,23 @@ class PdfRedactor:
                 if not work.rects:
                     continue
                 page = document[work.index]
-                for rect in _deduplicate(work.rects):
+                targets = _deduplicate(work.rects)
+                hidden = set(targets)
+                kept = [w.rect for w in work.map.words if w.rect not in hidden]
+                for rect in targets:
                     # get_text("words") bounding boxes are tight around glyph
                     # ink; a signature stamp, rotated text or unusual kerning
                     # can leave a sliver of the word just outside the box,
-                    # surviving the redaction. A small fixed margin costs
-                    # nothing on ordinary text and closes that gap.
-                    page.add_redact_annot(fitz.Rect(*rect) + _REDACT_MARGIN, fill=(0, 0, 0))
+                    # surviving the redaction. A small margin closes that gap,
+                    # but it must stop at the neighbours: MuPDF deletes every
+                    # character the rectangle touches, so on tight leading it
+                    # used to take words out of the line above.
+                    page.add_redact_annot(
+                        fitz.Rect(*clear_of_neighbours(rect, kept)), fill=(0, 0, 0)
+                    )
                 page.apply_redactions()
+                if pattern is not None:
+                    self._redact_leftovers(page, pattern)
 
             # Annotations (sticky notes, comments, stamps ...) and links
             # (mailto: / URI targets) carry text and targets that neither the
@@ -154,7 +173,7 @@ class PdfRedactor:
 
             verified = True
             try:
-                self._verify(output, placeholders.known_values())
+                self._verify(output, placeholders.known_values(), placeholders.exact_values())
             except VerificationFailedError:
                 if not self._settings.send_unverified_with_warning:
                     raise
@@ -179,6 +198,8 @@ class PdfRedactor:
                 except Exception:  # pragma: no cover - already broken
                     pass
             placeholders.clear()
+            if context is not None:
+                context.clear()
 
     # -- internals ----------------------------------------------------------
     def _open(self, source: bytes):
@@ -234,7 +255,9 @@ class PdfRedactor:
             pages.append(_PageWork(index=index, map=page_map))
         return pages
 
-    def _detect_page(self, text: str) -> list[DetectedEntity]:
+    def _detect_page(
+        self, text: str, context: DocumentContext | None = None
+    ) -> list[DetectedEntity]:
         """Detection bounded by the same per-call cap the NER providers use.
 
         A single PDF page can hold far more text than a Word paragraph, and a
@@ -245,10 +268,10 @@ class PdfRedactor:
         if not text.strip():
             return []
         if len(text) <= MAX_CHARS_PER_CALL:
-            return self._engine.detect(text, use_ner=True)
+            return self._engine.detect(text, use_ner=True, context=context)
         found: list[DetectedEntity] = []
         for offset, chunk in split_into_chunks(text, MAX_CHARS_PER_CALL):
-            for entity in self._engine.detect(chunk, use_ner=True):
+            for entity in self._engine.detect(chunk, use_ner=True, context=context):
                 entity.with_text(chunk)
                 entity.start += offset
                 entity.end += offset
@@ -332,7 +355,26 @@ class PdfRedactor:
         )
         return buffer.getvalue()
 
-    def _verify(self, output: bytes, source_values: set[str]) -> None:
+    @staticmethod
+    def _redact_leftovers(page, pattern) -> None:
+        """Second try, with the full margin, for glyphs a trimmed rectangle missed."""
+        from src.pdf._fitz import fitz
+
+        page_map = build_page_map(page)
+        rects = [
+            rect
+            for match in pattern.finditer(page_map.text)
+            for rect in page_map.rects_for(match.start(), match.end())
+        ]
+        if not rects:
+            return
+        for rect in _deduplicate(rects):
+            page.add_redact_annot(fitz.Rect(*rect) + _REDACT_MARGIN, fill=(0, 0, 0))
+        page.apply_redactions()
+
+    def _verify(
+        self, output: bytes, source_values: set[str], exact_values: set[str] = frozenset()
+    ) -> None:
         """Fail-closed re-scan of the produced PDF, mirroring the DOCX path.
 
         Two independent checks over the text re-extracted from the *output*:
@@ -351,6 +393,7 @@ class PdfRedactor:
         from src.pdf._fitz import fitz
 
         residual = build_residual_pattern(source_values)
+        exact = build_exact_pattern(exact_values)
         try:
             document = fitz.open(stream=output, filetype="pdf")
         except Exception:
@@ -383,12 +426,36 @@ class PdfRedactor:
                 if list(page.annots() or []) or page.get_links():
                     raise VerificationFailedError(detail="annotation")
                 text = strip_invisible(page.get_text("text") or "")
-                if survives(text, residual):
+                if survives(text, residual) or survives_exactly(text, exact):
                     raise VerificationFailedError(detail="residual_value")
                 if self._engine.detect_structured_only(text):
                     raise VerificationFailedError(detail="pdf_page")
         finally:
             document.close()
+
+
+def clear_of_neighbours(rect: Rect, kept: list[Rect]) -> Rect:
+    """``rect`` with the safety margin, minus whatever would touch ``kept`` words."""
+    x0, y0, x1, y1 = rect
+    left, top, right, bottom = (a + b for a, b in zip(rect, _REDACT_MARGIN))
+    height = y1 - y0
+    # Touching a character is enough to delete it, so even a strip through the
+    # middle of the line does the job when the neighbouring lines overlap it.
+    highest, lowest = y0 + 0.4 * height, y1 - 0.4 * height
+    for kx0, ky0, kx1, ky1 in kept:
+        if kx0 >= right or kx1 <= left or ky0 >= bottom or ky1 <= top:
+            continue
+        shared = min(ky1, y1) - max(ky0, y0)
+        if shared < 0.5 * min(ky1 - ky0, height):  # another line
+            if ky0 + ky1 < y0 + y1:
+                top = max(top, min(ky1 + _GAP, highest))
+            else:
+                bottom = min(bottom, max(ky0 - _GAP, lowest))
+        elif kx0 + kx1 < x0 + x1:  # the same line, before
+            left = max(left, min(kx1 + _GAP, x0))
+        else:
+            right = min(right, max(kx0 - _GAP, x1))
+    return (left, top, right, bottom)
 
 
 def _deduplicate(rects: list[Rect]) -> list[Rect]:

@@ -32,6 +32,11 @@ class PassportRecognizer(RuPatternRecognizer):
                     regex=r"(?<!\d)\d{4}\s?№?\s?\d{6}(?!\d)",
                     score=0.5,
                 ),
+                Pattern(
+                    name="passport-labelled",  # "серия 4511 номер 654321"
+                    regex=r"(?<!\d)\d{2}\s?\d{2}\s*,?\s*(?:номер|№|N)\s*\d{6}(?!\d)",
+                    score=0.6,
+                ),
             ],
             name="PassportRecognizer",
             context=CONTEXT,

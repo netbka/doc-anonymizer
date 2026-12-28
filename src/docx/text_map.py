@@ -22,7 +22,12 @@ T = W + "t"
 P = W + "p"
 TXBX = W + "txbxContent"
 DEL_TEXT = W + "delText"
+_PARAGRAPH_PROPERTIES = W + "pPr"
 INSTR_TEXT = W + "instrText"
+
+# Separators Word draws between runs. They are part of what the reader sees, so
+# without them "2." + tab + "SALE" reads as the host name "2.SALE".
+_SEPARATORS = {W + "tab": "\t", W + "ptab": "\t", W + "br": "\n", W + "cr": "\n"}
 
 
 @dataclass(slots=True)
@@ -52,6 +57,7 @@ class ParagraphTextMap:
             return 0
         replacements = sorted(replacements, key=lambda r: r.start)
         applied = 0
+        written: set[int] = set()
         for segment in self.segments:
             overlapping = [
                 r for r in replacements if r.start < segment.end and segment.start < r.end
@@ -64,8 +70,9 @@ class ParagraphTextMap:
                 begin = max(replacement.start, segment.start)
                 if begin > cursor:
                     pieces.append(self.text[cursor:begin])
-                if replacement.start >= segment.start:
+                if id(replacement) not in written:
                     pieces.append(replacement.value)
+                    written.add(id(replacement))
                     applied += 1
                 cursor = min(replacement.end, segment.end)
             if cursor < segment.end:
@@ -77,7 +84,7 @@ class ParagraphTextMap:
 
 
 def _own_text_nodes(paragraph: etree._Element) -> list[etree._Element]:
-    """``w:t`` nodes belonging to this paragraph, not to a nested one.
+    """``w:t`` and separator nodes belonging to this paragraph, not to a nested one.
 
     Nested paragraphs live inside ``w:txbxContent`` (text boxes) and table cells;
     they are visited separately by :func:`iter_paragraphs`.
@@ -91,9 +98,11 @@ def _own_text_nodes(paragraph: etree._Element) -> list[etree._Element]:
                 continue  # comments / processing instructions
             if tag == P or tag == TXBX:
                 continue
-            if tag == T:
+            if tag == T or tag in _SEPARATORS:
                 nodes.append(child)
                 continue
+            if tag == _PARAGRAPH_PROPERTIES:
+                continue  # w:tabs/w:tab there are tab *stops*, not characters
             walk(child)
 
     walk(paragraph)
@@ -111,6 +120,11 @@ def build_paragraph_map(paragraph: etree._Element) -> ParagraphTextMap:
     segments: list[Segment] = []
     cursor = 0
     for node in nodes:
+        separator = _SEPARATORS.get(node.tag)
+        if separator is not None:
+            chunks.append(separator)
+            cursor += len(separator)
+            continue
         value = node.text or ""
         segments.append(Segment(node=node, start=cursor, end=cursor + len(value)))
         chunks.append(value)
@@ -120,7 +134,7 @@ def build_paragraph_map(paragraph: etree._Element) -> ParagraphTextMap:
 
 def build_part_maps(root: etree._Element) -> list[ParagraphTextMap]:
     maps = [build_paragraph_map(p) for p in iter_paragraphs(root)]
-    return [m for m in maps if m.text]
+    return [m for m in maps if m.segments and m.text.strip()]
 
 
 def part_logical_texts(root: etree._Element) -> list[str]:

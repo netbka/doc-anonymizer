@@ -67,3 +67,10 @@ def test_an_empty_page_maps_to_an_empty_string():
     assert page_map.text == ""
     assert page_map.char_count == 0
     assert page_map.rects_for(0, 10) == []
+
+
+def test_a_wrapped_line_is_not_a_new_paragraph():
+    full = "The Supplier delivers the goods to the warehouse of Blue"
+    page_map = _map_of([full, "Sky Capital Inc. in Oslo.", "Short heading", "Another paragraph"])
+    assert "of Blue\nSky Capital" in page_map.text
+    assert "in Oslo.\n\nShort heading\n\nAnother" in page_map.text

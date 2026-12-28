@@ -68,6 +68,41 @@ def test_surviving_alt_text_is_caught_by_verification(settings):
         service._verify(tampered, set())  # noqa: SLF001
 
 
+def test_exact_alias_in_hidden_fields_is_checked_case_sensitively(settings):
+    service = make_service(settings, sanitize_metadata=False)
+    for value in ("ICE", "ice"):
+        files = [
+            fx.document_with_simple_field("Contract", f'MERGEFIELD "{value}"'),
+            service.process(fx.document_with_alt_text("Contract", value, "label")).content,
+        ]
+        for data in files:
+            if value == "ICE":
+                with pytest.raises(VerificationFailedError):
+                    service._verify(data, set(), {"ICE"})
+            else:
+                service._verify(data, set(), {"ICE"})
+
+
+def test_registration_number_in_a_field_is_redacted_and_verified(settings):
+    service = make_service(settings)
+    value = "77:01:0001234:567"
+    source = fx.document_with_simple_field("Contract", f'MERGEFIELD "{value}"')
+    with pytest.raises(VerificationFailedError):
+        service._verify(source, set())
+    result = service.process(source)
+    assert result.verified
+    assert value not in everything(result.content)
+
+
+def test_defined_alias_is_also_redacted_in_a_field(settings):
+    source = fx.document_with_simple_field(
+        "“ICE” means “Ilmari Cargo Express LLP”.", 'MERGEFIELD "ICE"'
+    )
+    result = make_service(settings).process(source)
+    assert result.verified
+    assert "ICE" not in everything(result.content)
+
+
 # -- DOCX fldSimple ----------------------------------------------------------------
 @pytest.mark.parametrize(
     "instruction",

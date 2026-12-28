@@ -10,7 +10,7 @@ import pytest
 import docx_builder as fx
 from fake_ner import FakeNerProvider
 from src.anonymization.service import AnonymizationService
-from src.integrations.vkteams.client import VkTeamsClient
+from src.integrations.vkteams.client import GroupWriteBlockedError, VkTeamsClient
 from src.integrations.vkteams.models import parse_events
 from src.jobs.processor import JobProcessor, build_result_name
 
@@ -240,3 +240,34 @@ async def test_nothing_persisted_after_a_job(settings, client, recorder, documen
     after = {name for name in os.listdir(settings.tmp_root) if not name.startswith("hb")}
     assert after <= before
     assert not [name for name in after if name.startswith("job-")]
+
+
+async def test_nothing_is_written_to_a_group(settings, client, recorder):
+    for chat_id in ("1@chat.agent", "1@CHAT.AGENT", "AbCdEfGhI-kLmN12oPq", ""):
+        with pytest.raises(GroupWriteBlockedError):
+            await client.send_text(chat_id, "t")
+        with pytest.raises(GroupWriteBlockedError):
+            await client.send_file(chat_id, "a.docx", b"x")
+    assert recorder.calls == []
+
+
+async def test_a_file_posted_in_a_group_is_ignored(settings, client, recorder):
+    payload = _events_payload()
+    payload["events"][0]["payload"]["chat"] = {"chatId": "1@chat.agent", "type": "group"}
+    message = parse_events(payload)[0]
+    await JobProcessor(settings, client, AnonymizationService(settings, ner_provider=FakeNerProvider())).handle(message)
+    await client.aclose()
+    assert recorder.calls == []
+
+
+
+def test_only_forwarded_files_count_and_duplicates_are_ignored():
+    payload = _events_payload()
+    parts = payload["events"][0]["payload"]["parts"]
+    forwarded = {"parts": [parts[0], {"type": "file", "payload": {"id": "new"}}]}
+    quoted = {"parts": [{"type": "file", "payload": {"fileId": "quoted"}}]}
+    parts.extend([
+        {"type": "forward", "payload": {"messages": [forwarded]}},
+        {"type": "reply", "payload": {"message": quoted}},
+    ])
+    assert [a.file_id for a in parse_events(payload)[0].attachments] == [FILE_ID, "new"]

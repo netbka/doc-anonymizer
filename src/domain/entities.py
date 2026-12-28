@@ -31,6 +31,7 @@ class EntityType:
     SWIFT_BIC = "SWIFT_BIC"
     FOREIGN_PASSPORT = "FOREIGN_PASSPORT"
     FOREIGN_BANK_ACCOUNT = "FOREIGN_BANK_ACCOUNT"
+    REGISTRATION_NUMBER = "REGISTRATION_NUMBER"
 
 
 ALL_ENTITY_TYPES: tuple[str, ...] = tuple(
@@ -45,8 +46,11 @@ class Priority(IntEnum):
 
     GENERIC = 1
     NER = 2
-    STRUCTURED = 3
-    VALIDATED = 4
+    # Names recognised by what surrounds them (legal form, title, patronymic) or
+    # by the document's own definition of a short name.
+    ANCHORED = 3
+    STRUCTURED = 4
+    VALIDATED = 5
 
 
 @dataclass(slots=True)
@@ -61,6 +65,13 @@ class DetectedEntity:
     priority: Priority = Priority.GENERIC
     normalized: str | None = None
     recognizer: str = ""
+    # The value is also an ordinary word or a short acronym, so its repeats are
+    # searched for with the same letter case only ("ICE", not "ice").
+    exact: bool = False
+    # Other spellings of the same value to look for in the rest of the document.
+    aliases: tuple[str, ...] = ()
+    # The same, for spellings that are also ordinary words ("Мороз").
+    exact_aliases: tuple[str, ...] = ()
 
     @property
     def length(self) -> int:

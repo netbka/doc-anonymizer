@@ -15,10 +15,12 @@ from src.anonymization.presidio_engine import DetectionEngine
 from src.anonymization.residual import (  # noqa: F401 - re-exported, used by tests
     MIN_RESIDUAL_LENGTH,
     PLACEHOLDER_RE,
+    build_exact_pattern,
     build_residual_pattern,
 )
 from src.anonymization.residual import outside_placeholders as _outside_placeholders
 from src.anonymization.residual import survives as _survives
+from src.anonymization.residual import survives_exactly as _survives_exactly
 from src.config import Settings
 from src.docx import channels
 from src.docx import metadata as metadata_module
@@ -42,6 +44,7 @@ from src.domain.errors import (
     VerificationFailedError,
 )
 from src.domain.formats import SourceFormat, detect_format
+from src.domain.lexicon import warmup as warm_up_lexicon
 from src.domain.replacement import PlaceholderMap
 
 
@@ -79,6 +82,7 @@ class AnonymizationService:
         warm = getattr(self._ner, "warmup", None)
         if callable(warm):
             warm()
+        warm_up_lexicon()
 
     def process_document(self, source: bytes) -> tuple[SourceFormat, AnonymizationResult]:
         """Detect the real format from the bytes and run the matching pipeline.
@@ -121,6 +125,7 @@ class AnonymizationService:
     def process(self, source: bytes) -> AnonymizationResult:
         started = time.monotonic()
         placeholders = PlaceholderMap()
+        context = None
         try:
             package = DocxPackage.from_bytes(source, self._limits)
 
@@ -144,15 +149,24 @@ class AnonymizationService:
                 # the merged HTML/RTF chunk is never read, so it is removed.
                 channels.remove_alt_chunks(package)
 
+            # The document's own vocabulary is read before anything is hidden:
+            # which quoted terms are roles and which are short company names.
+            part_names = package.text_part_names()
+            context = self._engine.build_context(
+                text for name in part_names for text in part_logical_texts(package.parse(name))
+            )
+
+            def detect(text: str) -> list[DetectedEntity]:
+                return self._engine.detect(text, use_ner=True, context=context)
+
             rewriter = PartRewriter(
-                self._detect,
+                detect,
                 placeholders,
                 detect_target=self._engine.detect_in_target,
                 clear_alt_text=self._settings.sanitize_metadata,
             )
             entity_types: set[str] = set()
             replaced = 0
-            part_names = package.text_part_names()
             # Bookmark names are decided up front: the bookmark, the anchors that
             # point to it and the field codes that reference it may sit in
             # different parts and must all get the same new name.
@@ -207,7 +221,7 @@ class AnonymizationService:
             output = package.to_bytes()
             verified = True
             try:
-                self._verify(output, placeholders.known_values())
+                self._verify(output, placeholders.known_values(), placeholders.exact_values())
             except VerificationFailedError:
                 if not self._settings.send_unverified_with_warning:
                     raise
@@ -228,12 +242,13 @@ class AnonymizationService:
         finally:
             # The value -> placeholder map lives only for the duration of a job.
             placeholders.clear()
+            if context is not None:
+                context.clear()
 
     # -- internals ----------------------------------------------------------
-    def _detect(self, text: str) -> list[DetectedEntity]:
-        return self._engine.detect(text, use_ner=True)
-
-    def _verify(self, output: bytes, source_values: set[str]) -> None:
+    def _verify(
+        self, output: bytes, source_values: set[str], exact_values: set[str] = frozenset()
+    ) -> None:
         """Fail-closed re-scan of the produced package.
 
         Two independent checks, both run over the *serialised* output:
@@ -253,6 +268,11 @@ class AnonymizationService:
         gone.
         """
         residual = build_residual_pattern(source_values)
+        exact = build_exact_pattern(exact_values)
+
+        def still_visible(value: str) -> bool:
+            return _survives(value, residual) or _survives_exactly(value, exact)
+
         package = DocxPackage.from_bytes(output, self._limits)
         text_parts = set(package.text_part_names())
 
@@ -264,13 +284,13 @@ class AnonymizationService:
         for name in text_parts:
             root = package.parse(name)
             for text in part_logical_texts(root):
-                if _survives(text, residual):
+                if still_visible(text):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(text, self._engine.detect_structured_only(text)):
                     raise VerificationFailedError(detail="text_part")
             for node in iter_instruction_nodes(root):
                 value = node.text or ""
-                if _survives(value, residual):
+                if still_visible(value):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(
                     value,
@@ -281,7 +301,7 @@ class AnonymizationService:
                     raise VerificationFailedError(detail="field_instruction")
             for element in iter_field_instruction_attributes(root):
                 value = element.get(FLD_INSTR_ATTR) or ""
-                if _survives(value, residual):
+                if still_visible(value):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(
                     value,
@@ -299,13 +319,13 @@ class AnonymizationService:
                 value = element.get(attribute) or ""
                 if self._settings.sanitize_metadata:
                     raise VerificationFailedError(detail="alt_text")
-                if _survives(value, residual):
+                if still_visible(value):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(value, self._engine.detect_in_target(value)):
                     raise VerificationFailedError(detail="alt_text")
             for element, attribute in iter_label_attributes(root):
                 value = element.get(attribute) or ""
-                if _survives(value, residual):
+                if still_visible(value):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(value, self._engine.detect_in_target(value)):
                     raise VerificationFailedError(detail="label_attribute")
@@ -321,7 +341,7 @@ class AnonymizationService:
             checks += [(el.get(W + "val") or "") for el in channels.iter_form_names(root)]
             checks += channels.iter_bookmark_names(root)
             for value in checks:
-                if _survives(value, residual):
+                if still_visible(value):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(value, self._engine.detect_in_target(value)):
                     raise VerificationFailedError(detail="label_attribute")
@@ -341,7 +361,7 @@ class AnonymizationService:
                 if (element.get("TargetMode") or "") != "External":
                     continue
                 target = element.get("Target") or ""
-                if _survives(target, residual):
+                if still_visible(target):
                     raise VerificationFailedError(detail="residual_value")
                 if _outside_placeholders(target, self._engine.detect_in_target(target)):
                     raise VerificationFailedError(detail="relationship_target")

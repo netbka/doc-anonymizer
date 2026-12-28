@@ -9,6 +9,8 @@ remains the common wire format between recognizers.
 
 from __future__ import annotations
 
+import re
+from dataclasses import replace
 from typing import Iterable, Sequence
 
 import tldextract
@@ -31,8 +33,14 @@ tldextract.extract = tldextract.TLDExtract(  # type: ignore[assignment]
     cache_dir=None,
 )
 
+from src.anonymization.context import DocumentContext, build_context
+from src.anonymization.names import find_companies, find_persons, find_unfamiliar_pairs
 from src.anonymization.ner.base import NerProvider
-from src.anonymization.recognizers.address import AddressRecognizer
+from src.anonymization.plausibility import refine
+from src.anonymization.recognizers.address import (
+    AddressRecognizer,
+    AnnouncedAddressRecognizer,
+)
 from src.anonymization.recognizers.bank_account import BankAccountRecognizer
 from src.anonymization.recognizers.bik import BikRecognizer
 from src.anonymization.recognizers.contract_number import (
@@ -52,15 +60,20 @@ from src.anonymization.recognizers.ogrn import OgrnRecognizer
 from src.anonymization.recognizers.ogrnip import OgrnipRecognizer
 from src.anonymization.recognizers.passport import PassportRecognizer
 from src.anonymization.recognizers.phone import RuPhoneRecognizer
+from src.anonymization.recognizers.registration_number import (
+    CadastralNumberRecognizer,
+    LicenceNumberRecognizer,
+    RegistrationNumberRecognizer,
+    RoutingNumberRecognizer,
+)
 from src.anonymization.recognizers.snils import SnilsRecognizer
 from src.anonymization.recognizers.swift_bic import SwiftBicRecognizer
 from src.domain.entities import DetectedEntity, EntityType, Priority
-from src.domain.generic_terms import is_generic_legal_term
+from src.domain.lexicon import is_acronym, is_cyrillic, is_ordinary, is_role_word, person_forms
 
-# NER types where a bare Russian contract-boilerplate word ("Договор",
-# "Исполнитель", ...) is a false positive, not a real identity - see
-# src/domain/generic_terms.py. LOCATION is included because natasha's
-# ORG/LOC boundary is fuzzy enough that these words get mistagged as either.
+# NER hits that need a second opinion: on contract language the models tag
+# ordinary words ("Claim", "loan", "Исполнитель") as names - see
+# src/anonymization/plausibility.py.
 _FILTERED_NER_TYPES = frozenset(
     {EntityType.PERSON, EntityType.ORGANIZATION, EntityType.LOCATION}
 )
@@ -90,6 +103,7 @@ _PRESIDIO_RENAME = {
 # during the verification pass.
 STRUCTURED_TYPES = frozenset(
     {
+        EntityType.REGISTRATION_NUMBER,
         EntityType.INN,
         EntityType.KPP,
         EntityType.OGRN,
@@ -132,7 +146,22 @@ class _ScoreFloorMixin:
 
 
 class _ConfidentUrlRecognizer(_ScoreFloorMixin, UrlRecognizer):
-    pass
+    def analyze(self, text, entities, nlp_artifacts=None, regex_flags=None):  # type: ignore[override]
+        results = super().analyze(text, entities, nlp_artifacts) or []
+        return [r for r in results if _is_url(text[r.start : r.end])]
+
+
+def _is_url(value: str) -> bool:
+    """presidio also accepts bare "host.tld", where any two words with a missing
+    space qualify: "2.SALE", "1.DEfinitions", "the Buyer.In addition"."""
+    if "://" in value or value.lower().startswith("www."):
+        return True
+    host = value.split("/", 1)[0]
+    labels = host.split(".")
+    if not any(ch.isalpha() for ch in "".join(labels[:-1])):
+        return False
+    suffix = labels[-1]
+    return suffix.islower() or (host.isupper() and "/" not in value and len(suffix) > 1)
 
 
 class _ConfidentIpRecognizer(_ScoreFloorMixin, IpRecognizer):
@@ -157,6 +186,11 @@ def _build_recognizers(anonymize_dates: bool) -> list[EntityRecognizer]:
         ContractNumberRecognizer(),
         DocumentNumberRecognizer(),
         AddressRecognizer(),
+        AnnouncedAddressRecognizer(),
+        RegistrationNumberRecognizer(),
+        CadastralNumberRecognizer(),
+        LicenceNumberRecognizer(),
+        RoutingNumberRecognizer(),
         RuPhoneRecognizer(),
         EmailRecognizer(),
         _ConfidentUrlRecognizer(),
@@ -171,6 +205,113 @@ def _priority_for(entity_type: str) -> Priority:
     if entity_type in VALIDATED_TYPES:
         return Priority.VALIDATED
     return Priority.STRUCTURED
+
+
+def _anchored_names(text: str, context: DocumentContext) -> list[DetectedEntity]:
+    """Companies, people and defined short names recognised without a model."""
+    found: list[DetectedEntity] = []
+    for hit in (*find_companies(text), *find_persons(text)):
+        surface = text[hit.start : hit.end]
+        aliases: tuple[str, ...] = ()
+        if hit.entity_type == EntityType.ORGANIZATION:
+            aliases = (hit.core,)
+        found.append(
+            DetectedEntity(
+                start=hit.start,
+                end=hit.end,
+                entity_type=hit.entity_type,
+                score=0.95,
+                text=surface,
+                priority=Priority.ANCHORED,
+                normalized=hit.core,
+                recognizer="anchor",
+                # «Ромашка» is hidden in every quote or legal form, but the word
+                # "ромашка" elsewhere in the text stays a word.
+                exact=_reads_as_words(hit.core, context),
+                aliases=aliases,
+            )
+        )
+    pattern = context.alias_pattern()
+    if pattern is not None:
+        for match in pattern.finditer(text):
+            found.append(
+                DetectedEntity(
+                    start=match.start(),
+                    end=match.end(),
+                    entity_type=EntityType.ORGANIZATION,
+                    score=0.9,
+                    text=match.group(0),
+                    priority=Priority.ANCHORED,
+                    normalized=context.company_behind(match.group(0)),
+                    recognizer="definition",
+                    exact=True,
+                )
+            )
+    return found
+
+
+def _reads_as_words(name: str, context: DocumentContext) -> bool:
+    words = re.findall(r"[^\W\d_][\w'’\-]*", name)
+    if len(words) == 1 and is_acronym(words[0]):
+        return True
+    return all(is_ordinary(w, context.lowercase_seen, heading=True) for w in words)
+
+
+def _join_names(entities: Iterable[DetectedEntity], text: str) -> list[DetectedEntity]:
+    """The Russian model sometimes returns "Белова" and "Анна" as two people."""
+    joined: list[DetectedEntity] = []
+    for entity in sorted(entities, key=lambda e: e.start):
+        last = joined[-1] if joined else None
+        if (
+            last is not None
+            and last.entity_type == entity.entity_type == EntityType.PERSON
+            and entity.start > last.end
+            and not text[last.end : entity.start].strip(" \u00a0")
+            and " " not in text[last.start : last.end] + text[entity.start : entity.end]
+        ):
+            joined[-1] = replace(
+                last, end=entity.end, text=text[last.start : entity.end], normalized=None
+            )
+            continue
+        joined.append(entity)
+    return joined
+
+
+def _identify_person(entity: DetectedEntity, context: DocumentContext) -> None:
+    """Surname spellings to look for elsewhere, and one key for every case form."""
+    words = re.findall(r"[^\W\d_][\w'’\-]{2,}", entity.text)
+    if len(re.findall(r"\w+", entity.text)) < 2:
+        return
+    plain: list[str] = []
+    exact: list[str] = []
+    if any(is_cyrillic(w) for w in words):
+        normalized, surnames = person_forms(tuple(words))
+        if entity.recognizer == "anchor" and len(words) >= 2:
+            entity.normalized = normalized
+        for word, forms in surnames.items():
+            if context.is_generic(word):
+                continue
+            for form in (word, *forms):
+                if len(form) < 4:
+                    continue
+                # "Мороз" the person is hidden, "мороз" the weather is not.
+                wordlike = is_ordinary(form, context.lowercase_seen, heading=True)
+                (exact if wordlike else plain).append(form.capitalize() if wordlike else form)
+    else:
+        for word in words:
+            if len(word) < 4:
+                continue
+            if not is_ordinary(word, context.lowercase_seen, heading=True):
+                plain.append(word)
+            elif (
+                word == words[-1]
+                and word.casefold() not in context.lowercase_seen
+                and not context.is_generic(word)
+                and not is_role_word(word)
+            ):
+                exact.append(word)  # "Oliver Hart", then "Hart acknowledges"
+    entity.aliases = tuple(dict.fromkeys(plain))
+    entity.exact_aliases = tuple(dict.fromkeys(exact))
 
 
 class DetectionEngine:
@@ -189,20 +330,44 @@ class DetectionEngine:
         self._ner_threshold = ner_threshold
 
     # -- public API ---------------------------------------------------------
-    def detect(self, text: str, use_ner: bool = True) -> list[DetectedEntity]:
+    def detect(
+        self, text: str, use_ner: bool = True, context: DocumentContext | None = None
+    ) -> list[DetectedEntity]:
+        """Everything confidential in one piece of text.
+
+        ``context`` is what the whole document says about its own vocabulary;
+        without it the piece is judged on its own.
+        """
         if not text or not text.strip():
             return []
+        if context is None:
+            context = build_context([text])
         found = self._run_patterns(text, self._recognizers)
+        found.extend(_anchored_names(text, context))
         if use_ner and self._ner is not None:
-            for entity in self._ner.analyze(text):
+            for entity in _join_names(self._ner.analyze(text), text):
                 if entity.score < self._ner_threshold:
                     continue
                 entity.with_text(text)
-                if entity.entity_type in _FILTERED_NER_TYPES and is_generic_legal_term(
-                    entity.text, entity.normalized
-                ):
-                    continue
-                found.append(entity)
+                if entity.entity_type in _FILTERED_NER_TYPES:
+                    found.extend(refine(entity, text, context))
+                else:
+                    found.append(entity)
+            for hit in find_unfamiliar_pairs(text, context.lowercase_seen):
+                found.append(
+                    DetectedEntity(
+                        start=hit.start,
+                        end=hit.end,
+                        entity_type=hit.entity_type,
+                        score=0.7,
+                        text=text[hit.start : hit.end],
+                        priority=Priority.GENERIC,
+                        recognizer="unfamiliar",
+                    )
+                )
+        for entity in found:
+            if entity.entity_type == EntityType.PERSON and not entity.exact:
+                _identify_person(entity, context)
         return found
 
     def detect_structured_only(self, text: str) -> list[DetectedEntity]:
@@ -218,6 +383,10 @@ class DetectionEngine:
                 if e.entity_type in TARGET_TYPES]
 
     # -- internals ----------------------------------------------------------
+    @staticmethod
+    def build_context(texts: Iterable[str]) -> DocumentContext:
+        return build_context(texts)
+
     def _run_patterns(
         self, text: str, recognizers: Iterable[EntityRecognizer]
     ) -> list[DetectedEntity]:

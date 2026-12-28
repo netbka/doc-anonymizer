@@ -54,6 +54,23 @@ def build_residual_pattern(source_values: set[str]) -> re.Pattern[str] | None:
     return re.compile(rf"(?<!\w)(?:{alternation})(?!\w)")
 
 
+def build_exact_pattern(values: set[str]) -> re.Pattern[str] | None:
+    """The case-sensitive counterpart for names that double as ordinary words."""
+    if not values:
+        return None
+    alternation = "|".join(
+        r"\s+".join(re.escape(part) for part in value.split(" "))
+        for value in sorted(values, key=len, reverse=True)
+    )
+    return re.compile(rf"(?<!\w)(?:{alternation})(?!\w)")
+
+
+def survives_exactly(text: str, pattern: re.Pattern[str] | None) -> bool:
+    if not text or pattern is None:
+        return False
+    return pattern.search(PLACEHOLDER_RE.sub(" ", text)) is not None
+
+
 def survives(text: str, pattern: re.Pattern[str] | None) -> bool:
     """True when a value that was replaced in the source is still readable."""
     if not text or pattern is None:

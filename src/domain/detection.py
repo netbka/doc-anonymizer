@@ -43,4 +43,11 @@ def has_context(text: str, start: int, end: int, words: tuple[str, ...], window:
     left = max(0, start - window)
     right = min(len(text), end + window // 2)
     around = (text[left:start] + " " + text[end:right]).casefold()
-    return any(word in around for word in words)
+    return any(_mentions(around, word) for word in words)
+
+
+def _mentions(around: str, word: str) -> bool:
+    # A short Latin label must stand alone: "bic" is also inside "arabic".
+    if len(word) <= 5 and word.isascii() and word.isalpha():
+        return re.search(rf"(?<![a-z]){word}(?![a-z])", around) is not None
+    return word in around

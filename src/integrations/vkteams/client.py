@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -38,6 +39,15 @@ RETRY_EXCEPTIONS = (
     httpx.RemoteProtocolError,
     httpx.WriteError,
 )
+
+
+class GroupWriteBlockedError(Exception):
+    """The bot only sends results to private chats."""
+
+
+def _require_private(chat_id: str) -> None:
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", chat_id) or chat_id.lower().endswith("@chat.agent"):
+        raise GroupWriteBlockedError("a private chat is required")
 
 
 class VkTeamsClient:
@@ -116,6 +126,7 @@ class VkTeamsClient:
         raise VkDownloadError(detail="http")
 
     async def send_text(self, chat_id: str, text: str) -> dict[str, Any]:
+        _require_private(chat_id)
         response = await self._request(
             "GET", "/messages/sendText", params={"token": self._token, "chatId": chat_id, "text": text}
         )
@@ -124,6 +135,7 @@ class VkTeamsClient:
     async def send_file(
         self, chat_id: str, filename: str, content: bytes, caption: str = ""
     ) -> dict[str, Any]:
+        _require_private(chat_id)
         data = {"token": self._token, "chatId": chat_id}
         if caption:
             data["caption"] = caption

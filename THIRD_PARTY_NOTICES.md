@@ -68,3 +68,9 @@ See the *License* section of the README.
   declares no SPDX expression, only the generic classifier `BSD License`.
 * **pytest-asyncio**: metadata says "Apache 2.0" without an SPDX version
   string; the classifier is `Apache Software License`.
+
+## English dictionary
+
+The English word list in `src/domain/data/en_words.txt` is a modified subset of SCOWL,
+filtered to keep only words made of lowercase ASCII letters.
+See [the complete copyright and permission notices](src/domain/data/SCOWL-COPYRIGHT.txt).

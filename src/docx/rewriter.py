@@ -101,18 +101,24 @@ class PartRewriter:
                 continue
             applied = text_map.apply(replacements)
             stats.replacements += applied
-        # Field codes (w:instrText) are not paragraph text and are missed by
-        # build_part_maps above, but a MERGEFIELD default value or similar can
-        # still carry a literal that was already assigned a placeholder
-        # elsewhere in the document.
-        for node in iter_instruction_nodes(root):
-            value = node.text or ""
-            new_value = pattern.sub(
+        # Both representations of field instructions can repeat a known alias.
+        def replace_literals(value: str) -> str:
+            return pattern.sub(
                 lambda m: self._placeholders.placeholder_for_literal(m.group(0)) or m.group(0),
                 value,
             )
+
+        for node in iter_instruction_nodes(root):
+            value = node.text or ""
+            new_value = replace_literals(value)
             if new_value != value:
                 node.text = new_value
+                stats.replacements += 1
+        for element in iter_field_instruction_attributes(root):
+            value = element.get(FLD_INSTR_ATTR) or ""
+            new_value = replace_literals(value)
+            if new_value != value:
+                element.set(FLD_INSTR_ATTR, new_value)
                 stats.replacements += 1
         return stats
 

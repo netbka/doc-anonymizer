@@ -72,7 +72,7 @@ class JobProcessor:
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
 
     async def handle(self, message: IncomingMessage) -> None:
-        if not message.has_file:
+        if not message.has_file or message.chat_type not in ("", "private"):
             return
         job_id = uuid.uuid4().hex[:8]
         chat_hash = hash_chat_id(message.chat_id)

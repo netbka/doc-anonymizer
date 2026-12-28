@@ -12,12 +12,20 @@ You can use it in two ways:
 
 * **Command line**, locally: `docanonym contract.docx` writes
   `contract.anonymized.docx` next to it.
-* **VK Teams bot**, in Docker: users send a file to a bot and get the
+* **VK Teams bot**, in Docker: users send a file in a private chat with the bot and get the
   anonymized file back in the same chat.
 
 Both use the same pipeline (`AnonymizationService`).
 
-## Privacy guarantees
+## Contract language
+
+DocAnonym uses local dictionaries and the surrounding clauses to separate names
+from ordinary contract words. It looks for company suffixes, titles and initials,
+recognises Russian case forms, and checks for registration numbers. The supplied
+[SCOWL notices](src/domain/data/SCOWL-COPYRIGHT.txt) cover the English dictionary.
+Inspect unusual names and words that can also be names before sharing a copy.
+
+## Privacy and verification
 
 * **No cloud, no LLM APIs.** No Azure, no OpenAI / Claude / any LLM service, no
   SaaS. Detection runs entirely in-process with local models (natasha,
@@ -590,7 +598,8 @@ recognizer becomes `INN`.
   only ever covered a subset of them, guaranteeing `VERIFICATION_FAILED` on
   any contract using this vocabulary. `PlaceholderMap` also registers an
   entity's *normalised* form for the sweep now, not just its raw surface
-  text, so the two no longer disagree on what "the same value" means. A name that no detector finds can remain in the output even when verification succeeds.
+  text, so the two no longer disagree on what "the same value" means.
+  A name that no detector finds can remain in the output even when verification succeeds.
   Review the result before sharing it.
 * **Text drawn as vector paths in a PDF is invisible to this system** — it has
   no extractable text, and if such a page carries no image either it is not
@@ -789,7 +798,8 @@ docker run ... -v /etc/ssl/company-ca.pem:/certs/company-ca.pem:ro \
 2. Put the token in `VK_TEAMS_BOT_TOKEN` and the server's Bot API base URL in
    `VK_TEAMS_BASE_URL` (typically `https://<your-teams-host>/bot/v1`).
 3. Allow the container outbound access to that host only.
-4. Send a `.docx` to the bot in a direct chat or add it to a group chat.
+4. Send a `.docx` in a private chat. The bot ignores group messages.
+   It accepts forwarded files and ignores quoted attachments in replies.
 
 Nothing else has to be configured on the VK Teams side: the bot uses long
 polling, so no public endpoint, no webhook URL and no inbound firewall rule are
@@ -914,7 +924,7 @@ PDF закрашивает с реальным удалением текста. 
   `0` - автоматическая проверка ничего не нашла (это не гарантия, что в файле не осталось персональных данных: проверьте результат вручную), `1` - ошибка обработки, `2` - неверные параметры, `3` -
   не удалось подтвердить, что результат чист (с `--strict` такой файл не
   записывается);
-* как бот VK Teams в Docker: `docker build`, заполнить `.env`
+* через личный чат с ботом VK Teams в Docker. Настройка: `docker build`, заполнить `.env`
   (`VK_TEAMS_BASE_URL`, `VK_TEAMS_BOT_TOKEN`), `docker compose up -d`.
 
 Лицензия: код репозитория - MIT. Для PDF используется PyMuPDF под лицензией

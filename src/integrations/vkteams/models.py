@@ -38,43 +38,44 @@ class IncomingMessage:
 
 
 def _collect_file_attachments(parts: list[Any]) -> list[FileAttachment]:
-    """Collect file/voice attachments, unwrapping forward/reply/mention wrappers.
-
-    VK Teams wraps a forwarded or replied-to message inside a part whose
-    payload carries a nested message (with its own ``parts``), rather than
-    listing the file at the top level. Without recursing into those wrapper
-    parts, forwarded documents are silently invisible to the bot.
-    """
-    attachments: list[FileAttachment] = []
-    for part in parts or []:
-        part_type = part.get("type")
-        part_payload = part.get("payload") or {}
-        if part_type in ("file", "voice"):
-            file_id = str(part_payload.get("fileId") or "")
-            if file_id:
-                attachments.append(
-                    FileAttachment(
+    """Follow the shared VK attachment contract: forwards are input, replies are references."""
+    attachments: dict[str, FileAttachment] = {}
+    pending: list[Any] = [parts]
+    visited: set[int] = set()
+    for current in pending:
+        if not isinstance(current, list) or id(current) in visited:
+            continue
+        visited.add(id(current))
+        for part in current:
+            if not isinstance(part, dict):
+                continue
+            part_type = str(part.get("type") or "").lower()
+            part_payload = part.get("payload")
+            if not isinstance(part_payload, dict):
+                continue
+            if part_type in ("file", "voice"):
+                raw_id = part_payload.get("fileId")
+                if raw_id is None:
+                    raw_id = part_payload.get("id", "")
+                file_id = str(raw_id if raw_id is not None else "").strip()
+                if file_id and file_id not in attachments:
+                    attachments[file_id] = FileAttachment(
                         file_id=file_id,
-                        part_type=str(part_type),
+                        part_type=part_type,
                         caption=str(part_payload.get("caption") or ""),
                     )
-                )
-        elif part_type in ("forward", "reply", "mention"):
-            nested_messages = (
-                part_payload.get("message")
-                or part_payload.get("messages")
-                or part_payload.get("forwardedMessage")
-            )
-            if isinstance(nested_messages, dict):
-                nested_messages = [nested_messages]
-            for nested in nested_messages or []:
-                if not isinstance(nested, dict):
-                    continue
-                attachments.extend(_collect_file_attachments(nested.get("parts") or []))
-            # Some gateways flatten the nested message's parts directly onto the wrapper payload.
-            if not nested_messages and part_payload.get("parts"):
-                attachments.extend(_collect_file_attachments(part_payload.get("parts") or []))
-    return attachments
+            elif part_type == "forward":
+                nested = part_payload.get("message")
+                if nested is None:
+                    nested = part_payload.get("messages")
+                if nested is None:
+                    nested = part_payload.get("forwardedMessage")
+                if nested is None:
+                    nested = part_payload
+                for message in nested if isinstance(nested, list) else [nested]:
+                    if isinstance(message, dict):
+                        pending.append(message.get("parts"))
+    return list(attachments.values())
 
 
 def parse_events(payload: dict[str, Any]) -> list[IncomingMessage]:
