@@ -1,0 +1,62 @@
+[project]
+name = "docanonym"
+version = "1.1.0"
+description = "On-premise anonymizer for DOCX, DOC and PDF: command line and VK Teams bot"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "presidio-analyzer==2.2.358",
+    "presidio-anonymizer==2.2.358",
+    "natasha==1.6.0",
+    "navec==0.10.0",
+    "slovnet==0.6.0",
+    "razdel==0.5.0",
+    # English NER (PERSON/ORG/GPE) for non-Russian documents. The model wheel
+    # is pip-installed at BUILD time only (see Dockerfile) - runtime never
+    # downloads it, same offline guarantee as the natasha/navec/slovnet data.
+    "spacy==3.7.5",
+    # spaCy's CLI submodule (imported unconditionally by spacy/__init__.py)
+    # needs click; without pinning it directly, "typer-slim" (a click-less
+    # variant of typer) can get resolved instead of "typer", leaving it out.
+    "click==8.1.8",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.7.1/en_core_web_sm-3.7.1-py3-none-any.whl",
+    "httpx==0.28.1",
+    "pydantic==2.13.5",
+    "pydantic-settings==2.6.1",
+    "python-docx==1.1.2",
+    "lxml==6.1.3",
+    # pymorphy2 (pulled in by natasha) still imports pkg_resources,
+    # which setuptools removed in 81.
+    "setuptools==80.9.0",
+]
+
+[project.optional-dependencies]
+# PDF true redaction (add_redact_annot / apply_redactions). PyMuPDF is
+# AGPL-3.0 (or a commercial Artifex licence), so it is an extra, not a core
+# dependency. Ships prebuilt wheels with MuPDF statically linked.
+pdf = [
+    "pymupdf==1.26.7",
+]
+dev = [
+    "pytest==8.3.3",
+    "pytest-asyncio==0.24.0",
+]
+
+[project.scripts]
+docanonym = "src.cli:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,0 +1,22 @@
+services:
+  anonymizer:
+    build: .
+    image: docanonym:1.1.0
+    env_file: [.env]
+    restart: unless-stopped
+    # /tmp is the only writable location; it is RAM-backed and disappears with
+    # the container, which is what makes the service stateless by construction.
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    # No published ports: outbound-only connections to the VK Teams server.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Mount the custom CA read-only when SSL_CA_BUNDLE is set:
+    # volumes:
+    #   - ./certs/company-ca.pem:/certs/company-ca.pem:ro
